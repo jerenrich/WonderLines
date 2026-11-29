@@ -25,3 +25,9 @@ docs/app-store/2026-10-17/review-response-draft.txt
 
 # Production verification diagnostics stay local.
 /docs/app-store/2026-11-11/WonderLines-1.0-10-service-verification.zip
+/docs/app-store/2026-11-11/production-service-check.json
+/docs/app-store/2026-11-11/alternate-model-check.json
+/docs/app-store/2026-11-11/probe-harness-invalid-composition.json
+/docs/app-store/2026-11-13/production-service-check.json
+/docs/app-store/2026-11-14/build13-production-api-log-access.json
+/docs/app-store/2026-11-14/build13-production-log-access.json
