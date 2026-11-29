@@ -22,3 +22,6 @@ docs/app-store/**/review-contact.private.json
 docs/app-store/2026-10-06/review-response-mp4-draft.txt
 docs/app-store/2026-10-06/review-response-zip.txt
 docs/app-store/2026-10-17/review-response-draft.txt
+
+# Production verification diagnostics stay local.
+/docs/app-store/2026-11-11/WonderLines-1.0-10-service-verification.zip

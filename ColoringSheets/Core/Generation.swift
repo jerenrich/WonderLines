@@ -563,6 +563,8 @@ final class WorkerClient: GenerationServing {
     private let legacyCredential: String?
     private let identities: AnonymousIdentityStore?
     private let appAttest: AppAttestClient
+    private let diagnosticLog: DiagnosticLog?
+    @MainActor private var diagnostics: DiagnosticLog { diagnosticLog ?? .shared }
     private let session: URLSession
     private let pendingStore: PendingGenerationStore
     private let recoverySleep: @Sendable (Duration) async throws -> Void
@@ -571,11 +573,12 @@ final class WorkerClient: GenerationServing {
     init(serviceURL: URL = defaultServiceURL, session: URLSession? = nil, identities: AnonymousIdentityStore = AnonymousIdentityStore(),
          pendingStore: PendingGenerationStore = .shared,
          recoverySleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
-         appAttest: AppAttestClient = AppAttestClient()) {
+         appAttest: AppAttestClient? = nil, diagnostics: DiagnosticLog? = nil) {
         self.serviceURL = serviceURL
         self.endpoint = serviceURL.appending(path: "/v1/generations")
         self.legacyCredential = nil
-        self.appAttest = appAttest
+        self.appAttest = appAttest ?? AppAttestClient(diagnostics: diagnostics)
+        self.diagnosticLog = diagnostics
         self.identities = identities
         self.pendingStore = pendingStore
         self.recoverySleep = recoverySleep
@@ -587,6 +590,7 @@ final class WorkerClient: GenerationServing {
         self.endpoint = Self.endpoint
         self.legacyCredential = credential
         self.appAttest = AppAttestClient()
+        self.diagnosticLog = nil
         self.identities = nil
         self.pendingStore = .shared
         self.recoverySleep = { try await Task.sleep(for: $0) }
@@ -632,13 +636,13 @@ final class WorkerClient: GenerationServing {
         let authToken: String
         do { authToken = try await authorization() }
         catch {
-            await DiagnosticLog.shared.record("Account", "failed before generation", model: request.model, error: error)
+            await diagnostics.record("Account", "failed before generation", model: request.model, error: error)
             throw error
         }
         // Shared identity registration/renewal can finish after this caller stops waiting.
         guard !Task.isCancelled else { throw GenerationError.cancelled }
         let generationID = UUID()
-        await DiagnosticLog.shared.record("Generation", "started", generationID: generationID, model: request.model)
+        await diagnostics.record("Generation", "started", generationID: generationID, model: request.model)
         http.setValue("Bearer " + authToken, forHTTPHeaderField: "Authorization")
         http.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let idempotencyKey = generationID.uuidString.lowercased()
@@ -654,7 +658,7 @@ final class WorkerClient: GenerationServing {
                                                         idempotencyKey: idempotencyKey, body: requestBody)
                 for (name, value) in headers ?? [:] { http.setValue(value, forHTTPHeaderField: name) }
             } catch {
-                await DiagnosticLog.shared.record("Device verification", "failed before generation POST",
+                await diagnostics.record("Device verification", "failed before generation POST",
                                                   generationID: generationID, model: request.model, error: error)
                 throw GenerationError.deviceVerification
             }
@@ -669,12 +673,12 @@ final class WorkerClient: GenerationServing {
         }
         let data: Data
         let response: URLResponse
-        await DiagnosticLog.shared.record("Generation POST", "sending", generationID: generationID, model: request.model)
+        await diagnostics.record("Generation POST", "sending", generationID: generationID, model: request.model)
         do { (data, response) = try await session.data(for: http) }
         catch {
             await submissionLease.finish()
             Self.logger.error("Generation transport failed id=\(generationID.uuidString, privacy: .public) urlError=\((error as? URLError)?.errorCode ?? 0)")
-            await DiagnosticLog.shared.record("Generation POST", "transport failed; checking existing job",
+            await diagnostics.record("Generation POST", "transport failed; checking existing job",
                                               generationID: generationID, model: request.model, error: error)
             if Task.isCancelled || (error as? URLError)?.code == .cancelled { throw GenerationError.cancelled }
             if legacyCredential != nil { throw GenerationError.uncertain }
@@ -683,11 +687,11 @@ final class WorkerClient: GenerationServing {
         await submissionLease.finish()
         guard let response = response as? HTTPURLResponse else { throw GenerationError.uncertain }
         Self.logResponse("generation", data: data, response: response, generationID: generationID)
-        await DiagnosticLog.shared.record("Generation POST", "response", generationID: generationID,
+        await diagnostics.record("Generation POST", "response", generationID: generationID,
                                           model: request.model, httpStatus: response.statusCode,
                                           workerCode: Self.workerErrorCode(data, response: response))
         if let outcome = Self.moderationDiagnostic(data, response: response) {
-            await DiagnosticLog.shared.record("Content moderation", outcome, generationID: generationID,
+            await diagnostics.record("Content moderation", outcome, generationID: generationID,
                                               model: request.model, httpStatus: response.statusCode,
                                               workerCode: Self.workerErrorCode(data, response: response))
         }
@@ -711,7 +715,7 @@ final class WorkerClient: GenerationServing {
         func summary(_ outcome: String, error: Error? = nil) async {
             let duration = started.duration(to: .now).components
             let elapsed = duration.seconds * 1000 + duration.attoseconds / 1_000_000_000_000_000
-            await DiagnosticLog.shared.record("Recovery summary", "\(outcome); attempts=\(completedAttempts); elapsedMs=\(elapsed)", generationID: generationID, model: requestedModel, error: error)
+            await diagnostics.record("Recovery summary", "\(outcome); attempts=\(completedAttempts); elapsedMs=\(elapsed)", generationID: generationID, model: requestedModel, error: error)
         }
         let attempts = 120
         var retryDelay: Duration = .seconds(5)
@@ -732,7 +736,7 @@ final class WorkerClient: GenerationServing {
                 request.setValue("Bearer " + authorization, forHTTPHeaderField: "Authorization")
                 completedAttempts += 1
                 if foregroundCheck {
-                    await DiagnosticLog.shared.record("Recovery", "foreground check sending; attempt=\(attempt + 1)",
+                    await diagnostics.record("Recovery", "foreground check sending; attempt=\(attempt + 1)",
                         generationID: generationID, model: requestedModel)
                 }
                 do {
@@ -742,7 +746,7 @@ final class WorkerClient: GenerationServing {
                     let state = "HTTP \(http.statusCode):\(code ?? "none")"
                     if state != lastState || foregroundCheck {
                         Self.logResponse("recovery", data: data, response: http, generationID: generationID)
-                        await DiagnosticLog.shared.record("Recovery", "\(foregroundCheck ? "foreground check response" : "state changed"); attempt=\(attempt + 1)", generationID: generationID, model: requestedModel, httpStatus: http.statusCode, workerCode: code)
+                        await diagnostics.record("Recovery", "\(foregroundCheck ? "foreground check response" : "state changed"); attempt=\(attempt + 1)", generationID: generationID, model: requestedModel, httpStatus: http.statusCode, workerCode: code)
                         lastState = state
                     }
                     if http.statusCode == 202 { continue }
@@ -758,7 +762,7 @@ final class WorkerClient: GenerationServing {
                     await summary("recovered")
                     return result
                 } catch is ForegroundReadInterrupted {
-                    await DiagnosticLog.shared.record("Recovery", "replacing interrupted read after foreground", generationID: generationID, model: requestedModel)
+                    await diagnostics.record("Recovery", "replacing interrupted read after foreground", generationID: generationID, model: requestedModel)
                     continue
                 } catch is CancellationError { throw GenerationError.cancelled }
                 catch let error as GenerationError { throw error }
@@ -767,7 +771,7 @@ final class WorkerClient: GenerationServing {
                     let nsError = error as NSError
                     let state = "\(nsError.domain):\(nsError.code)"
                     if state != lastState {
-                        await DiagnosticLog.shared.record("Recovery", "transport failed; attempt=\(attempt + 1)", generationID: generationID, model: requestedModel, error: error)
+                        await diagnostics.record("Recovery", "transport failed; attempt=\(attempt + 1)", generationID: generationID, model: requestedModel, error: error)
                         lastState = state
                     }
                 }
@@ -870,15 +874,15 @@ final class WorkerClient: GenerationServing {
             // Keep the original job identity even if a successful response omits its header.
             let result = ColoringResult(data: parsed.data, image: parsed.image, requestedModel: parsed.requestedModel,
                                         metrics: parsed.metrics, access: parsed.access, generationID: generationID)
-            await DiagnosticLog.shared.record("Generation result", "ready", generationID: generationID, model: requestedModel)
+            await diagnostics.record("Generation result", "ready", generationID: generationID, model: requestedModel)
             // The gallery acknowledges only after accepting and saving the sheet.
             // Cancellation between this return and delivery must remain recoverable.
             return result
         } catch {
             if response.statusCode == 200, let reason = Self.imageValidationFailure(data, response: response) {
-                await DiagnosticLog.shared.record("Response validation", reason, generationID: generationID, model: requestedModel)
+                await diagnostics.record("Response validation", reason, generationID: generationID, model: requestedModel)
             }
-            await DiagnosticLog.shared.record("Generation result", "unusable", generationID: generationID,
+            await diagnostics.record("Generation result", "unusable", generationID: generationID,
                                               model: requestedModel, error: error)
             // Keep interrupted, authentication and transient failures recoverable.
             let terminal = [400, 410, 422, 429].contains(response.statusCode) ||
@@ -910,13 +914,13 @@ final class WorkerClient: GenerationServing {
         do { (data, response) = try await session.data(for: request) }
         catch {
             Self.logger.error("Installation transport failed urlError=\((error as? URLError)?.errorCode ?? 0)")
-            await DiagnosticLog.shared.record(saved == nil ? "Account registration" : "Account renewal",
+            await diagnostics.record(saved == nil ? "Account registration" : "Account renewal",
                                               "transport failed", error: error)
             throw GenerationError.uncertain
         }
         if let http = response as? HTTPURLResponse {
             Self.logResponse(saved == nil ? "installation" : "renewal", data: data, response: http)
-            await DiagnosticLog.shared.record(saved == nil ? "Account registration" : "Account renewal",
+            await diagnostics.record(saved == nil ? "Account registration" : "Account renewal",
                                               "response", httpStatus: http.statusCode,
                                               workerCode: Self.workerErrorCode(data, response: http))
         }

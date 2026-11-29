@@ -29,6 +29,42 @@ private final class PrivacyService: GenerationServing {
 
 @MainActor
 final class PrivacyTests: XCTestCase {
+    func testPrivacyDocumentsAllowKnownProviderRedirectsAndAnchors() {
+        for address in [
+            "https://jerenrich.github.io/WonderLines/privacy.html#information-we-collect",
+            "https://www.cloudflare.com/privacypolicy/",
+            "https://openai.com/policies/privacy-policy/",
+            "https://openai.com/en-US/policies/privacy-policy/",
+            "https://fal.ai/privacy", "https://fal.ai/legal/privacy-policy",
+            "https://docs.typesafe.ai/legal", "https://typesafe.ai/legal/privacy-policy",
+            "https://www.apple.com/legal/privacy/", "https://www.apple.com/legal/privacy/en-ww/"
+        ] {
+            XCTAssertTrue(PrivacyPolicyNavigation.allowsDocument(URL(string: address)), address)
+        }
+    }
+
+    func testPrivacyDocumentsRejectBrowsingAndURLBypasses() {
+        XCTAssertFalse(PrivacyPolicyNavigation.allowsDocument(nil))
+        for address in [
+            "https://jerenrich.github.io/WonderLines/",
+            "https://openai.com/", "https://openai.com/chatgpt/",
+            "https://fal.ai/models", "https://docs.typesafe.ai/",
+            "https://www.apple.com/", "https://www.cloudflare.com/products/",
+            "https://www.cloudflare.com/privacypolicy/other",
+            "https://www.cloudflare.com/privacypolicy?redirect=https://example.com",
+            "https://www.cloudflare.com:444/privacypolicy/",
+            "https://user:password@www.cloudflare.com/privacypolicy/",
+            "https://www.cloudflare.com.evil.example/privacypolicy/",
+            "https://www.cloudflare.com/%70rivacypolicy/",
+            "https://www.cloudflare.com/privacypolicy%2f..%2fproducts/",
+            "http://www.cloudflare.com/privacypolicy/",
+            "file:///privacy.html", "about:blank", "mailto:support@example.com",
+            "javascript:window.location='https://example.com'"
+        ] {
+            XCTAssertFalse(PrivacyPolicyNavigation.allowsDocument(URL(string: address)), address)
+        }
+    }
+
     private var suite: String!
     private var defaults: UserDefaults!
     override func setUp() {
@@ -108,6 +144,23 @@ final class PrivacyTests: XCTestCase {
         XCTAssertFalse(retry.hasConsent)
         XCTAssertNil(file.load())
     }
+
+    func testDeletionClearsOnlyTheInjectedDiagnosticStore() async {
+        let ownerEvents = Set(DiagnosticLog.shared.events.map(\.id))
+        let diagnostics = DiagnosticLog(defaults: defaults)
+        diagnostics.record("Test account", "enrolled")
+        diagnostics.flush()
+        let service = PrivacyService()
+        let model = ColoringViewModel(service: service, isMock: false, defaults: defaults, diagnostics: diagnostics)
+
+        await model.deleteAccountAndData()
+
+        XCTAssertEqual(service.deletions, 1)
+        XCTAssertTrue(diagnostics.events.isEmpty)
+        XCTAssertTrue(DiagnosticLog(defaults: defaults).events.isEmpty)
+        XCTAssertTrue(ownerEvents.isSubset(of: Set(DiagnosticLog.shared.events.map(\.id))))
+    }
+
     func testReportFailurePreservesSheetAndSuccessRemovesIt() async {
         defaults.set(PrivacyConsent.currentVersion, forKey: PrivacyConsent.key)
         let service = PrivacyService()

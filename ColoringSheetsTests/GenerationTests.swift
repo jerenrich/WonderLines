@@ -560,11 +560,14 @@ private actor SyntheticAppleAttest: AppleAttesting {
     private var invalidKeys = Set<String>()
     var invalidatesEveryKey = false
     var attestationError: DCError.Code?
+    private var assertionError: DCError.Code = .invalidKey
     private var rejectedFirstAttestation = false
-    func configure(invalidKeys: Set<String> = [], everyKey: Bool = false, attestationError: DCError.Code? = nil) {
+    func configure(invalidKeys: Set<String> = [], everyKey: Bool = false, attestationError: DCError.Code? = nil,
+                   assertionError: DCError.Code = .invalidKey) {
         self.invalidKeys = invalidKeys
         invalidatesEveryKey = everyKey
         self.attestationError = attestationError
+        self.assertionError = assertionError
     }
     func generateKey() async throws -> String {
         let key = Data("synthetic-key-\(keys.count)".utf8).base64EncodedString()
@@ -581,7 +584,7 @@ private actor SyntheticAppleAttest: AppleAttesting {
         return Data("synthetic-attestation".utf8)
     }
     func generateAssertion(_ keyID: String, clientDataHash: Data) async throws -> Data {
-        if invalidatesEveryKey || invalidKeys.contains(keyID) { throw DCError(.invalidKey) }
+        if invalidatesEveryKey || invalidKeys.contains(keyID) { throw DCError(assertionError) }
         return Data("synthetic-assertion".utf8)
     }
 }
@@ -589,23 +592,42 @@ private actor SyntheticAppleAttest: AppleAttesting {
 private final class AttestationTestServer: @unchecked Sendable {
     private let lock = NSLock()
     private var remoteKey: String?
+    private var statusFailure: Int?
     private var requests: [URLRequest] = []
     var recorded: [URLRequest] { lock.withLock { requests } }
+    func replaceRemoteKey(with key: String?) { lock.withLock { remoteKey = key } }
+    func failStatus(with status: Int?) { lock.withLock { statusFailure = status } }
     func respond(_ request: URLRequest) throws -> (HTTPURLResponse, Data) {
         try lock.withLock {
             requests.append(request)
             let result: [String: Any]
+            var status = 200
             switch request.url!.path {
             case "/v1/app-attest/challenge": result = ["challenge": "synthetic-challenge"]
             case "/v1/app-attest/attest":
-                // URLProtocol exposes POST bodies as a stream; the value itself
-                // is irrelevant here. Account/key replacement is tested server-side.
-                remoteKey = "server-key"
+                var data = request.httpBody ?? Data()
+                if let stream = request.httpBodyStream {
+                    stream.open()
+                    defer { stream.close() }
+                    var buffer = [UInt8](repeating: 0, count: 4096)
+                    while stream.hasBytesAvailable {
+                        let count = stream.read(&buffer, maxLength: buffer.count)
+                        guard count >= 0 else { throw URLError(.cannotDecodeContentData) }
+                        if count == 0 { break }
+                        data.append(contentsOf: buffer.prefix(count))
+                    }
+                }
+                let body = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+                remoteKey = try XCTUnwrap(body?["keyID"] as? String)
                 result = ["attested": true]
-            case "/v1/app-attest/status": result = ["keyID": remoteKey as Any? ?? NSNull()]
+            case "/v1/app-attest/status":
+                if let statusFailure {
+                    status = statusFailure
+                    result = ["error": ["code": "service_unavailable"]]
+                } else { result = ["keyID": remoteKey as Any? ?? NSNull()] }
             default: throw URLError(.unsupportedURL)
             }
-            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+            return (HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil,
                                     headerFields: ["Content-Type": "application/json"])!,
                     try JSONSerialization.data(withJSONObject: result))
         }
@@ -613,17 +635,210 @@ private final class AttestationTestServer: @unchecked Sendable {
 }
 
 final class AppAttestRecoveryTests: XCTestCase {
-    private func withClient(_ operation: (AppAttestClient, SyntheticAppleAttest, URLSession, AttestationTestServer) async throws -> Void) async throws {
+    func testMissingOrReplacedServerEnrollmentRecoversBeforeGeneration() async throws {
+        for remoteKey in [nil, "another-confirmed-key"] as [String?] {
+            try await withClient { client, apple, session, server in
+                let account = UUID()
+                func proof() async throws -> [String: String]? {
+                    try await client.proof(accountID: account, token: "original-account-token",
+                        serviceURL: URL(string: "https://example.test")!, session: session,
+                        idempotencyKey: UUID().uuidString.lowercased(), body: Data("{}".utf8))
+                }
+                _ = try await proof()
+                server.replaceRemoteKey(with: remoteKey)
+                async let first = proof()
+                async let second = proof()
+                async let third = proof()
+                let proofs = try await [first, second, third]
+                XCTAssertTrue(proofs.allSatisfy { $0?["X-App-Attest-Assertion"] != nil })
+                let keys = await apple.keys
+                XCTAssertEqual(keys.count, 2, "A confirmed server mismatch must replace the key once across the batch")
+                XCTAssertEqual(server.recorded.filter { $0.url?.path == "/v1/app-attest/attest" }.count, 2)
+                XCTAssertTrue(server.recorded.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == "Bearer original-account-token" })
+                XCTAssertFalse(server.recorded.contains { $0.url?.path == "/v1/generations" || $0.url?.path == "/v1/installations" })
+            }
+        }
+    }
+
+    func testUnchangedServerEnrollmentKeepsOriginalKey() async throws {
+        try await withClient { client, apple, session, server in
+            let account = UUID()
+            for _ in 0..<3 {
+                _ = try await client.proof(accountID: account, token: "original-account-token",
+                    serviceURL: URL(string: "https://example.test")!, session: session,
+                    idempotencyKey: UUID().uuidString.lowercased(), body: Data("{}".utf8))
+            }
+            let keys = await apple.keys
+            XCTAssertEqual(keys.count, 1)
+            XCTAssertEqual(server.recorded.filter { $0.url?.path == "/v1/app-attest/attest" }.count, 1)
+        }
+    }
+
+    func testServerEnrollmentReadFailureDoesNotReplaceKeyOrBypassVerification() async throws {
+        try await withClient { client, apple, session, server in
+            let account = UUID()
+            func proof() async throws -> [String: String]? {
+                try await client.proof(accountID: account, token: "original-account-token",
+                    serviceURL: URL(string: "https://example.test")!, session: session,
+                    idempotencyKey: UUID().uuidString.lowercased(), body: Data("{}".utf8))
+            }
+            _ = try await proof()
+            server.failStatus(with: 503)
+            do {
+                _ = try await proof()
+                XCTFail("An unavailable status read must not assume enrollment is missing")
+            } catch { }
+            server.failStatus(with: nil)
+            let recovered = try await proof()
+            XCTAssertNotNil(recovered)
+            let keys = await apple.keys
+            XCTAssertEqual(keys.count, 1, "A transient server failure must retain the existing key")
+            XCTAssertEqual(server.recorded.filter { $0.url?.path == "/v1/app-attest/attest" }.count, 1)
+        }
+    }
+
+    func testSavedKeyInvalidInputRecoversOnceAcrossConcurrentSheets() async throws {
+        try await withClient { client, apple, session, server in
+            let account = UUID()
+            func proof() async throws -> [String: String]? {
+                try await client.proof(accountID: account, token: "original-account-token",
+                    serviceURL: URL(string: "https://example.test")!, session: session,
+                    idempotencyKey: UUID().uuidString.lowercased(), body: Data("{}".utf8))
+            }
+            _ = try await proof()
+            await apple.configure(invalidKeys: Set(await apple.keys), assertionError: .invalidInput)
+            async let first = proof()
+            async let second = proof()
+            async let third = proof()
+            let proofs = try await [first, second, third]
+            XCTAssertTrue(proofs.allSatisfy { $0?["X-App-Attest-Assertion"] != nil })
+            let keys = await apple.keys
+            XCTAssertEqual(keys.count, 2, "All sheets must share one replacement enrollment")
+            XCTAssertEqual(server.recorded.filter { $0.url?.path == "/v1/app-attest/attest" }.count, 2)
+            XCTAssertTrue(server.recorded.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == "Bearer original-account-token" })
+            XCTAssertFalse(server.recorded.contains { $0.url?.path == "/v1/generations" || $0.url?.path == "/v1/installations" })
+        }
+    }
+
+    func testRejectedKeyInvalidatesAnOverlappingStatusRead() async throws {
+        let challengeHeld = expectation(description: "The first proof is ready to request an assertion")
+        let statusHeld = expectation(description: "A sibling is checking the original key")
+        let statusCancelled = expectation(description: "The obsolete status read was cancelled")
+        let lock = NSLock()
+        typealias HeldResponse = (connection: HeldRequestURLProtocol, status: Int, data: Data)
+        var holdNextChallenge = false
+        var statusReads = 0
+        var heldChallenge: HeldResponse?
+        var heldStatus: HeldResponse?
+
+        try await withClient(intercept: { connection, status, data in
+            lock.withLock {
+                switch connection.request.url?.path {
+                case "/v1/app-attest/challenge" where holdNextChallenge:
+                    holdNextChallenge = false
+                    heldChallenge = (connection, status, data)
+                    challengeHeld.fulfill()
+                    return true
+                case "/v1/app-attest/status":
+                    statusReads += 1
+                    guard statusReads == 2 else { return false }
+                    heldStatus = (connection, status, data)
+                    statusHeld.fulfill()
+                    return true
+                default: return false
+                }
+            }
+        }) { client, apple, session, server in
+            HeldRequestURLProtocol.stopped = { connection in
+                if lock.withLock({ heldStatus?.connection === connection }) { statusCancelled.fulfill() }
+            }
+            let account = UUID()
+            @Sendable func proof() async throws -> [String: String]? {
+                try await client.proof(accountID: account, token: "original-account-token",
+                    serviceURL: URL(string: "https://example.test")!, session: session,
+                    idempotencyKey: UUID().uuidString.lowercased(), body: Data("{}".utf8))
+            }
+
+            _ = try await proof()
+            await apple.configure(invalidKeys: Set(await apple.keys))
+            lock.withLock { holdNextChallenge = true }
+            async let first = proof()
+            await fulfillment(of: [challengeHeld], timeout: 3)
+            let challenge = try XCTUnwrap(lock.withLock { heldChallenge })
+            async let second = proof()
+            await fulfillment(of: [statusHeld], timeout: 3)
+            challenge.connection.finish(status: challenge.status, data: challenge.data)
+            await fulfillment(of: [statusCancelled], timeout: 3)
+            if let stale = lock.withLock({ heldStatus }) {
+                stale.connection.finish(status: stale.status, data: stale.data)
+            }
+
+            let proofs = try await [first, second]
+            XCTAssertTrue(proofs.allSatisfy { $0?["X-App-Attest-Assertion"] != nil })
+            let keys = await apple.keys
+            XCTAssertEqual(keys.count, 2, "Both proofs must use one replacement")
+            XCTAssertEqual(server.recorded.filter { $0.url?.path == "/v1/app-attest/attest" }.count, 2)
+        }
+    }
+
+    func testPersistentAssertionInvalidInputStopsAfterOneReplacement() async throws {
+        try await withClient { client, apple, session, server in
+            await apple.configure(everyKey: true, assertionError: .invalidInput)
+            do {
+                _ = try await client.proof(accountID: UUID(), token: "synthetic",
+                    serviceURL: URL(string: "https://example.test")!, session: session,
+                    idempotencyKey: UUID().uuidString.lowercased(), body: Data("{}".utf8))
+                XCTFail("Persistent assertion failures must not loop or bypass verification")
+            } catch { }
+            let keys = await apple.keys
+            XCTAssertEqual(keys.count, 2)
+            XCTAssertFalse(server.recorded.contains { $0.url?.path == "/v1/generations" })
+        }
+    }
+
+    func testTemporaryAssertionFailureDoesNotReplaceKey() async throws {
+        try await withClient { client, apple, session, _ in
+            await apple.configure(everyKey: true, assertionError: .serverUnavailable)
+            do {
+                _ = try await client.proof(accountID: UUID(), token: "synthetic",
+                    serviceURL: URL(string: "https://example.test")!, session: session,
+                    idempotencyKey: UUID().uuidString.lowercased(), body: Data("{}".utf8))
+                XCTFail("Temporary errors must be returned to the caller")
+            } catch { XCTAssertEqual((error as? DCError)?.code, .serverUnavailable) }
+            let keys = await apple.keys
+            XCTAssertEqual(keys.count, 1)
+        }
+    }
+
+    private func withClient(intercept: ((HeldRequestURLProtocol, Int, Data) -> Bool)? = nil,
+                            _ operation: (AppAttestClient, SyntheticAppleAttest, URLSession, AttestationTestServer) async throws -> Void) async throws {
         let keychain = "AttestRecovery-\(UUID())"
         let apple = SyntheticAppleAttest()
         let server = AttestationTestServer()
         let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [MockURLProtocol.self]
+        if let intercept {
+            config.protocolClasses = [HeldRequestURLProtocol.self]
+            HeldRequestURLProtocol.handler = { connection in
+                do {
+                    let (response, data) = try server.respond(connection.request)
+                    if !intercept(connection, response.statusCode, data) {
+                        connection.finish(status: response.statusCode, data: data)
+                    }
+                } catch {
+                    XCTFail("Unexpected test request: \(error)")
+                    connection.finish(status: 500)
+                }
+            }
+        } else {
+            config.protocolClasses = [MockURLProtocol.self]
+            MockURLProtocol.handler = server.respond
+        }
         let session = URLSession(configuration: config)
-        MockURLProtocol.handler = server.respond
         defer {
             session.invalidateAndCancel()
             MockURLProtocol.handler = nil
+            HeldRequestURLProtocol.handler = nil
+            HeldRequestURLProtocol.stopped = nil
             SecItemDelete([kSecClass as String: kSecClassGenericPassword,
                            kSecAttrService as String: keychain] as CFDictionary)
         }

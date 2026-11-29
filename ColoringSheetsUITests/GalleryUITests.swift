@@ -10,9 +10,9 @@ final class GalleryUITests: XCTestCase {
         let surprise = app.buttons["surpriseMe"]
         XCTAssertTrue(surprise.waitForExistence(timeout: 5))
         XCTAssertEqual(surprise.label, "Surprise me")
-        let buttonFrame = surprise.frame
+        let buttonSize = surprise.frame.size
         let subject = app.descendants(matching: .any).matching(identifier: "subject").firstMatch
-        let descriptionFrame = subject.frame
+        let descriptionWidth = subject.frame.width
         surprise.tap()
         XCTAssertFalse((subject.value as? String ?? "").isEmpty)
         XCTAssertFalse(app.staticTexts["generationProgress"].exists, "Surprise only fills an editable idea")
@@ -20,8 +20,10 @@ final class GalleryUITests: XCTestCase {
         let generate = app.buttons["generate"]
         XCTAssertTrue(generate.isEnabled)
         app.buttons["dismissKeyboard"].tap()
-        assertSameFrame(generate.frame, buttonFrame)
-        assertSameFrame(subject.frame, descriptionFrame)
+        let buttonFrame = generate.frame
+        let descriptionFrame = subject.frame
+        XCTAssertEqual(buttonFrame.size, buttonSize)
+        XCTAssertEqual(descriptionFrame.width, descriptionWidth, accuracy: 1)
         generate.tap()
         let stop = app.buttons["stopGeneration"]
         XCTAssertTrue(stop.waitForExistence(timeout: 5))
@@ -40,7 +42,7 @@ final class GalleryUITests: XCTestCase {
         XCTAssertEqual(preview.value as? String, selectedSheet)
         XCTAssertFalse(app.staticTexts["generationProgress"].exists)
         app.buttons["dismissKeyboard"].tap()
-        assertSameFrame(generate.frame, buttonFrame)
+        XCTAssertEqual(generate.frame.size, buttonSize)
         let screenshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         screenshot.name = "A new surprise idea keeps the previous sheet"
         screenshot.lifetime = .keepAlways
@@ -71,7 +73,7 @@ final class GalleryUITests: XCTestCase {
         assertSameFrame(stop.frame, buttonFrame)
         assertSameFrame(subject.frame, descriptionFrame)
         let screenshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        screenshot.name = "Generate becomes neutral STOP in the same space"
+        screenshot.name = "Generate becomes a stop icon in the same space"
         screenshot.lifetime = .keepAlways
         add(screenshot)
         XCTAssertTrue(generate.waitForExistence(timeout: 30))
@@ -119,7 +121,7 @@ final class GalleryUITests: XCTestCase {
         XCTAssertEqual(stop.label, "Stop waiting")
         assertSameFrame(stop.frame, generateFrame)
         let waiting = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        waiting.name = "Neutral STOP replaces Generate without moving the composer"
+        waiting.name = "The stop icon replaces Generate without moving the composer"
         waiting.lifetime = .keepAlways
         add(waiting)
         app.buttons["clearDescription"].tap()
@@ -254,6 +256,67 @@ final class GalleryUITests: XCTestCase {
         // into view. Its cached accessibility tree already exists at that point.
         let visible = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: element)
         XCTAssertEqual(XCTWaiter.wait(for: [visible], timeout: 5), .completed, file: file, line: line)
+    }
+
+    @MainActor
+    private func waitForKeyboardBelow(_ element: XCUIElement, in app: XCUIApplication,
+                                      file: StaticString = #filePath, line: UInt = #line) {
+        // XCTest can return from typing before the software keyboard moves the composer.
+        let keyboard = app.keyboards.firstMatch
+        let settled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            guard keyboard.exists else { return false }
+            let frame = keyboard.frame
+            return frame.height > 100 && frame.maxY <= app.frame.maxY + 1 && element.frame.maxY < frame.minY
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [settled], timeout: 5), .completed, file: file, line: line)
+    }
+
+    @MainActor
+    func testDescriptionGrowsToFitAndCapsWhileTyping() {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments = ["--mock", "-descriptionDraft", "", "-childAge", "6"]
+        app.launch()
+
+        let subject = app.descendants(matching: .any).matching(identifier: "subject").firstMatch
+        XCTAssertTrue(subject.waitForExistence(timeout: 5))
+        subject.tap()
+        XCTAssertTrue(app.buttons["dismissKeyboard"].waitForExistence(timeout: 5))
+        let emptyHeight = subject.frame.height
+        subject.typeText("A fox\nUnder stars")
+        let twoLineHeight = subject.frame.height
+        XCTAssertEqual(twoLineHeight, emptyHeight, accuracy: 2)
+        subject.typeText("\nBy a pond")
+        let lineHeight = subject.frame.height - twoLineHeight
+        XCTAssertGreaterThan(lineHeight, 10, "The third line should expand the field")
+
+        let generate = app.buttons["generate"]
+        let actionSize = generate.frame.size
+        XCTAssertGreaterThanOrEqual(actionSize.width, 44)
+        XCTAssertLessThanOrEqual(actionSize.width, 60)
+        XCTAssertGreaterThanOrEqual(actionSize.height, 44)
+        subject.typeText("\nWith frogs\nAnd reeds\nAnd lilies\nAnd fireflies\nAnd a bridge")
+        let extraLines: CGFloat = app.frame.width < 600 ? 2 : 4
+        XCTAssertEqual(subject.frame.height, twoLineHeight + extraLines * lineHeight, accuracy: 3)
+        XCTAssertEqual(generate.frame.size, actionSize)
+
+        subject.typeText("!")
+        XCTAssertTrue((subject.value as? String)?.hasSuffix("And a bridge!") == true)
+        waitForKeyboardBelow(subject, in: app)
+        XCTAssertTrue(generate.isHittable)
+        let clear = app.buttons["clearDescription"]
+        waitUntilHittable(clear)
+        let screenshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        screenshot.name = "Long description follows the cursor above the keyboard"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        clear.tap()
+        XCTAssertEqual(subject.value as? String, "")
+        XCTAssertEqual(subject.frame.height, emptyHeight, accuracy: 2)
+        XCTAssertTrue(app.keyboards.firstMatch.exists)
+        subject.typeText(String(repeating: "A fox in a garden ", count: 18) + "with flowers")
+        XCTAssertGreaterThan(subject.frame.height, twoLineHeight, "Soft-wrapped text should also expand the field")
     }
 
     @MainActor
@@ -587,24 +650,16 @@ final class GalleryUITests: XCTestCase {
         XCTAssertEqual(subject.value as? String, "")
         XCTAssertFalse(app.buttons["clearDescription"].exists)
         XCTAssertEqual(subject.frame.width, beforeClearSize.width, accuracy: 1)
-        XCTAssertEqual(subject.frame.height, beforeClearSize.height, accuracy: 1)
+        XCTAssertEqual(subject.frame.height, emptyFrame.height, accuracy: 2)
         XCTAssertTrue(app.buttons["surpriseMe"].isEnabled)
         subject.typeText("A new idea")
-        // On iPhone the keyboard can exist in accessibility before its entrance
-        // animation finishes. Wait for it to be on screen before tapping the
-        // clear button, whose position moves with the composer during that time.
-        let keyboardShown = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            let keyboard = app.keyboards.firstMatch
-            return keyboard.exists && keyboard.frame.maxY <= app.frame.maxY + 1 &&
-                subject.frame.maxY < keyboard.frame.minY
-        }, object: nil)
-        XCTAssertEqual(XCTWaiter.wait(for: [keyboardShown], timeout: 5), .completed)
+        waitForKeyboardBelow(subject, in: app)
         let beforeFocusedClear = subject.frame
         app.buttons["clearDescription"].tap()
         XCTAssertEqual(subject.value as? String, "")
         XCTAssertTrue(subject.isHittable, "Clearing must leave the editor visible")
         XCTAssertEqual(subject.frame.width, beforeFocusedClear.width, accuracy: 1)
-        XCTAssertEqual(subject.frame.height, beforeFocusedClear.height, accuracy: 1)
+        XCTAssertEqual(subject.frame.height, emptyFrame.height, accuracy: 2)
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
         subject.typeText("A moonlit garden")
         XCTAssertEqual(subject.value as? String, "A moonlit garden")

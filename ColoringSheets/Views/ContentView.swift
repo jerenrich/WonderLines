@@ -7,6 +7,7 @@ struct ContentView: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ScaledMetric(relativeTo: .body) private var descriptionLineHeight: CGFloat = 22
     @FocusState private var descriptionFocused: Bool
     @State private var composerHeight: CGFloat = 240
     @State private var export: ExportItem?
@@ -23,6 +24,8 @@ struct ContentView: View {
     @State private var detailMessage: String?
     private let ink = Color(red: 0.12, green: 0.25, blue: 0.29)
     private let accent = Color(red: 0.12, green: 0.45, blue: 0.49)
+    private let composerVerticalPadding: CGFloat = 12
+    private let descriptionPadding: CGFloat = 10
     private var sheetCountLabel: String { "\(store.imageCount) \(store.imageCount == 1 ? "sheet" : "sheets")" }
     private var demoCountLabel: String { "\(store.imageCount) demo \(store.imageCount == 1 ? "sheet" : "sheets")" }
     private var needsIdea: Bool { store.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -38,7 +41,11 @@ struct ContentView: View {
             let narrow = geometry.size.width < 600 || typeSize.isAccessibilitySize
             let inset: CGFloat = narrow ? 12 : 24
             let editingInShortWindow = descriptionFocused && geometry.size.height < 300
-            let composerLimit = max(44, geometry.size.height - (editingInShortWindow ? 8 : 112))
+            let composerBottomPadding: CGFloat = descriptionFocused ? 44 : 8
+            let reservedHeight: CGFloat = editingInShortWindow ? 24 : 104
+            let composerLimit = max(44, geometry.size.height - composerBottomPadding - reservedHeight)
+            let compactDescription = narrow || UIDevice.current.userInterfaceIdiom == .phone
+            let descriptionLineRange = descriptionLines(fitting: composerLimit, compact: compactDescription)
             VStack(spacing: 12) {
                 header(narrow: narrow || geometry.size.height < 400)
                     .frame(height: editingInShortWindow ? 0 : nil)
@@ -67,7 +74,7 @@ struct ContentView: View {
                 // Keep one editor in the hierarchy across rotation and keyboard changes.
                 // Scrolling is needed only when short windows or large text exhaust the space.
                 ScrollView {
-                    composer(narrow: narrow)
+                    composer(descriptionLines: descriptionLineRange)
                         .background(GeometryReader { content in
                             Color.clear
                                 .onAppear { composerHeight = content.size.height }
@@ -78,7 +85,7 @@ struct ContentView: View {
                 .frame(height: min(composerHeight, composerLimit))
                 .padding(.horizontal, inset)
                 // Leave room for the floating keyboard toolbar while editing.
-                .padding(.bottom, descriptionFocused ? 44 : 8)
+                .padding(.bottom, composerBottomPadding)
             }
             .foregroundStyle(ink)
         }
@@ -228,13 +235,19 @@ struct ContentView: View {
         }
     }
 
-    private func composer(narrow: Bool) -> some View {
+    private func descriptionLines(fitting height: CGFloat, compact: Bool) -> ClosedRange<Int> {
+        let textHeight = height - 2 * (composerVerticalPadding + descriptionPadding)
+        let availableLines = max(1, Int(textHeight / descriptionLineHeight))
+        return min(2, availableLines)...min(compact ? 4 : 6, availableLines)
+    }
+
+    private func composer(descriptionLines: ClosedRange<Int>) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            controls(narrow: narrow)
+            controls(descriptionLines: descriptionLines)
             generationStatus
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.vertical, composerVerticalPadding)
         .background(.white, in: RoundedRectangle(cornerRadius: 18))
         .overlay(RoundedRectangle(cornerRadius: 18)
             .strokeBorder(accent.opacity(descriptionFocused ? 0.45 : 0.15))
@@ -263,7 +276,7 @@ struct ContentView: View {
         .accessibilityHidden(store.description.isEmpty)
     }
 
-    private func controls(narrow: Bool) -> some View {
+    private func controls(descriptionLines: ClosedRange<Int>) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             // Never swap this field's parent when focus or window width changes.
             HStack(alignment: .center, spacing: 12) {
@@ -271,9 +284,10 @@ struct ContentView: View {
                     TextField("Description", text: $store.description,
                               prompt: Text(descriptionFocused ? "" : "Describe your coloring sheet…")
                                 .foregroundStyle(.secondary), axis: .vertical)
-                        .lineLimit(2, reservesSpace: true)
+                        .font(.body)
+                        .lineLimit(descriptionLines)
                         .focused($descriptionFocused)
-                        .padding(10)
+                        .padding(descriptionPadding)
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .accessibilityLabel("Description")
                         .accessibilityIdentifier("subject")
@@ -291,22 +305,10 @@ struct ContentView: View {
                         store.generate()
                     }
                 } label: {
-                    Group {
-                        if narrow {
-                            Image(systemName: primaryActionSymbol)
-                                .frame(minWidth: 28, minHeight: 32)
-                        } else {
-                            // Reserve the same space for all three actions.
-                            ZStack {
-                                Label(generateTitle, systemImage: "sparkles")
-                                Label("Surprise me", systemImage: "shuffle")
-                            }
-                            .opacity(0)
-                            .overlay { Label(primaryActionTitle, systemImage: primaryActionSymbol) }
-                            .frame(minHeight: 32)
-                        }
-                    }
-                    .foregroundStyle(store.isGenerating || (!needsIdea && store.validationMessage != nil) ? ink : .white)
+                    Image(systemName: primaryActionSymbol)
+                        .font(.system(size: 17, weight: .semibold))
+                        .frame(minWidth: 28, minHeight: 32)
+                        .foregroundStyle(store.isGenerating || (!needsIdea && store.validationMessage != nil) ? ink : .white)
                 }
                 .fixedSize(horizontal: true, vertical: false)
                 .buttonStyle(.borderedProminent)

@@ -2,6 +2,28 @@ import XCTest
 
 final class PrivacyUITests: XCTestCase {
     @MainActor
+    func testPrivacyPolicyBlocksNavigationToTheRestOfTheWebsite() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--mock"]
+        app.launch()
+        app.buttons["settings"].tap()
+        reveal(app.buttons["privacyPolicy"], in: app)
+        app.buttons["privacyPolicy"].tap()
+        let viewer = app.webViews["privacyPolicyWebView"]
+        XCTAssertTrue(viewer.waitForExistence(timeout: 5))
+        let home = viewer.links["Wonder Lines home"]
+        XCTAssertTrue(home.waitForExistence(timeout: 35), "The actual privacy document must remain readable.")
+        home.tap()
+        XCTAssertTrue(app.alerts["Link unavailable here"].waitForExistence(timeout: 5))
+        app.alerts.buttons["OK"].tap()
+        XCTAssertTrue(home.exists, "A blocked link must preserve the privacy document.")
+        XCTAssertEqual(app.state, .runningForeground)
+        app.buttons["closePrivacyPolicy"].tap()
+        XCTAssertTrue(app.navigationBars["Settings"].exists)
+    }
+
+    @MainActor
     func testPrivacyPolicyStaysInAppAndReturnsToEachScreen() {
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -84,7 +106,23 @@ final class PrivacyUITests: XCTestCase {
         let field = app.textFields["parentalGateAnswer"]
         XCTAssertTrue(field.waitForExistence(timeout: 5))
         field.tap(); field.typeText(value)
-        app.buttons["parentalGateContinue"].tap()
+        let hideKeyboard = app.buttons["Hide keyboard"]
+        if hideKeyboard.exists && hideKeyboard.isHittable { hideKeyboard.tap() }
+        let next = app.buttons["parentalGateContinue"]
+        let enabled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: next)
+        XCTAssertEqual(XCTWaiter.wait(for: [enabled], timeout: 5), .completed)
+        // The iPad sheet moves as its keyboard appears. XCTest can report idle
+        // while still holding the button's earlier position above the new one.
+        var previous = next.frame
+        var stableSamples = 0
+        for _ in 0..<10 {
+            Thread.sleep(forTimeInterval: 0.3)
+            let current = next.frame
+            stableSamples = current == previous ? stableSamples + 1 : 0
+            previous = current
+            if stableSamples >= 3 && next.isHittable { break }
+        }
+        next.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
     }
     @MainActor
     private func reveal(_ element: XCUIElement, in app: XCUIApplication) {

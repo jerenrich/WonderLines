@@ -110,6 +110,7 @@ final class ColoringViewModel: ObservableObject {
     let isMock: Bool
     private let service: any GenerationServing
     private let defaults: UserDefaults
+    private let diagnostics: DiagnosticLog
     private let now: () -> Date
     private var lastActiveAt: Date?
     private var tasks: [Task<Void, Never>] = []
@@ -134,9 +135,10 @@ final class ColoringViewModel: ObservableObject {
     private static let saveFailureMessage = "The sheets could not be saved on this device. Keep the app open so they stay available; saving is retried when you leave or return to the app."
 
     init(service: any GenerationServing, isMock: Bool, defaults: UserDefaults = .standard,
-         galleryStore: GalleryStore? = nil, requiresConsent: Bool? = nil,
+         galleryStore: GalleryStore? = nil, requiresConsent: Bool? = nil, diagnostics: DiagnosticLog? = nil,
          now: @escaping () -> Date = Date.init) {
         self.service = service; self.isMock = isMock; self.defaults = defaults
+        self.diagnostics = diagnostics ?? .shared
         self.now = now
         self.requiresConsent = requiresConsent ?? !isMock
         hasConsent = defaults.integer(forKey: PrivacyConsent.key) == PrivacyConsent.currentVersion
@@ -194,7 +196,7 @@ final class ColoringViewModel: ObservableObject {
         } catch {
             localSaveFailed = true
             batchMessage = Self.saveFailureMessage
-            DiagnosticLog.shared.record("Gallery", "local save failed; recovery IDs retained", error: error)
+            diagnostics.record("Gallery", "local save failed; recovery IDs retained", error: error)
             return false
         }
     }
@@ -269,7 +271,7 @@ final class ColoringViewModel: ObservableObject {
             for key in ["descriptionDraft", "childAge", "generationModel", "imageCount", PrivacyConsent.key, PrivacyConsent.deletionKey] {
                 defaults.removeObject(forKey: key)
             }
-            DiagnosticLog.shared.clear()
+            diagnostics.clear()
             hasConsent = false; deletionPending = false; showsConsent = false
             phase = .idle
             privacyMessage = "Your service account, saved sheets and app history have been deleted. Copies you exported remain where you saved or shared them. Provider logs follow the retention described in the privacy policy."
@@ -404,7 +406,7 @@ final class ColoringViewModel: ObservableObject {
         revealsImmediately = false
         batchStarted = .now
         persistState()
-        DiagnosticLog.shared.record("Batch", "started; requested=\(activeBatchSize); mode=\(isMock ? "mock" : "live")", batchID: current)
+        diagnostics.record("Batch", "started; requested=\(activeBatchSize); mode=\(isMock ? "mock" : "live")", batchID: current)
         // Each task starts its own request without waiting for the other requests.
         // Validate and capture every composition before starting any paid request.
         // Editing/resizing cannot change the subject, age, or size of this batch.
@@ -517,7 +519,7 @@ final class ColoringViewModel: ObservableObject {
     private func logBatchSummary(_ reason: String) {
         let duration = batchStarted.duration(to: .now).components
         let elapsed = duration.seconds * 1000 + duration.attoseconds / 1_000_000_000_000_000
-        DiagnosticLog.shared.record("Batch summary", "\(reason); requested=\(activeBatchSize); succeeded=\(readyCount); failed=\(failedCount); unfinished=\(activeBatchSize - completedCount); elapsedMs=\(elapsed)", batchID: attempt)
+        diagnostics.record("Batch summary", "\(reason); requested=\(activeBatchSize); succeeded=\(readyCount); failed=\(failedCount); unfinished=\(activeBatchSize - completedCount); elapsedMs=\(elapsed)", batchID: attempt)
     }
 
     func cancel() {
@@ -556,7 +558,7 @@ final class ColoringViewModel: ObservableObject {
             // A completed batch has no more arrivals to retry a failed save.
             persistState()
         }
-        DiagnosticLog.shared.flush()
+        diagnostics.flush()
     }
 
     func enteredForeground() async {
@@ -574,8 +576,8 @@ final class ColoringViewModel: ObservableObject {
             revealsImmediately = true
             revealTask?.cancel(); revealTask = nil
             revealPendingResults()
-            DiagnosticLog.shared.record("App foreground", "resuming existing checks; requested=\(activeBatchSize); ready=\(readyCount)", batchID: interruptedAttempt)
-            DiagnosticLog.shared.flush()
+            diagnostics.record("App foreground", "resuming existing checks; requested=\(activeBatchSize); ready=\(readyCount)", batchID: interruptedAttempt)
+            diagnostics.flush()
             await service.resumePolling()
         }
         await refreshUnfinishedSheets()
@@ -681,7 +683,7 @@ final class ColoringViewModel: ObservableObject {
         let current = UUID(); attempt = current
         batchStarted = .now
         persistState()
-        DiagnosticLog.shared.record("Batch", "recovery started; requested=\(activeBatchSize); mode=\(isMock ? "mock" : "live")", batchID: current)
+        diagnostics.record("Batch", "recovery started; requested=\(activeBatchSize); mode=\(isMock ? "mock" : "live")", batchID: current)
         tasks = pending.map { entry in
             Task { [weak self, service] in
                 let outcome: Result<ColoringResult, Error>

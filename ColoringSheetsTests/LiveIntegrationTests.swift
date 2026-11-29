@@ -323,3 +323,90 @@ final class LiveIntegrationTests: XCTestCase {
             .write(to: directory.appendingPathComponent("summary.json"), options: .atomic)
     }
 }
+
+/// A disposable real-device account exercises destructive privacy actions without
+/// touching the app user's identity, App Attest enrollment, preferences, gallery or diagnostics.
+final class ReleasePrivacyIntegrationTests: XCTestCase {
+    @MainActor
+    func testExplicitDisposableAccountReportingWithdrawalAndDeletion() async throws {
+        guard ProcessInfo.processInfo.environment["COLORING_EXPLICIT_RELEASE_PRIVACY"] == "build13-one-sheet" else {
+            throw XCTSkip("Physical privacy verification requires explicit one-sheet opt-in.")
+        }
+        #if targetEnvironment(simulator)
+        throw XCTSkip("Requires real Apple App Attest hardware.")
+        #else
+        let configuration = AppConfiguration.load()
+        XCTAssertFalse(configuration.mock)
+        let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("LiveVerification", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let claim = directory.appendingPathComponent("release-build13-privacy-one-sheet.claim")
+        guard !FileManager.default.fileExists(atPath: claim.path) else {
+            throw XCTSkip("This device has already claimed its build 13 privacy test.")
+        }
+        let suite = "ReleasePrivacy-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let diagnostics = DiagnosticLog(defaults: defaults)
+        let identities = AnonymousIdentityStore(service: suite)
+        let attestation = AppAttestClient(keychainService: suite + ".app-attest", diagnostics: diagnostics)
+        let client = WorkerClient(serviceURL: configuration.serviceURL, identities: identities,
+            pendingStore: PendingGenerationStore(defaults: defaults), appAttest: attestation, diagnostics: diagnostics)
+        let gallery = GalleryStore(url: directory.appendingPathComponent(suite + "-gallery.json"))
+        defer { try? gallery.remove() }
+        let store = ColoringViewModel(service: client, isMock: false, defaults: defaults, galleryStore: gallery,
+                                      diagnostics: diagnostics)
+        store.description = "A friendly flower in a garden"
+        store.setImageCount(1)
+        store.generate()
+        XCTAssertTrue(store.showsConsent)
+        let beforeConsent = await identities.session()
+        XCTAssertNil(beforeConsent, "No account registration before sharing consent.")
+        try Data("claimed before acceptance".utf8).write(to: claim, options: .withoutOverwriting)
+        do {
+            store.acceptConsent()
+            let deadline = ContinuousClock.now + .seconds(240)
+            while store.result == nil && ContinuousClock.now < deadline {
+                if case .error = store.phase { break }
+                try await Task.sleep(for: .milliseconds(250))
+            }
+            XCTAssertFalse(store.isGenerating)
+            let result = try XCTUnwrap(store.result, "Disposable live generation must succeed: \(store.phase)")
+            let generationID = try XCTUnwrap(result.generationID)
+            let savedIdentity = await identities.session()
+            let original = try XCTUnwrap(savedIdentity)
+            XCTAssertTrue(store.hasConsent)
+            store.withdrawConsent()
+            let reopened = ColoringViewModel(service: client, isMock: false, defaults: defaults, galleryStore: gallery,
+                                             diagnostics: diagnostics)
+            XCTAssertFalse(reopened.hasConsent)
+            XCTAssertNotNil(reopened.result, "Withdrawal must retain received sheets.")
+            reopened.generate()
+            XCTAssertTrue(reopened.showsConsent)
+            XCTAssertFalse(reopened.isGenerating, "Withdrawal must prevent new paid generation.")
+            await reopened.reportSelectedSheet(reason: .other)
+            XCTAssertTrue(reopened.results.isEmpty, "Confirmed reporting removes the sheet.")
+            var read = URLRequest(url: configuration.serviceURL.appending(path: "/v1/generations/" + generationID.uuidString.lowercased()))
+            read.setValue("Bearer " + original.accessToken, forHTTPHeaderField: "Authorization")
+            let (_, blocked) = try await URLSession.shared.data(for: read)
+            XCTAssertEqual((blocked as? HTTPURLResponse)?.statusCode, 410, "Reported images must not be recoverable.")
+            await reopened.deleteAccountAndData()
+            XCTAssertFalse(reopened.deletionPending)
+            XCTAssertTrue(reopened.results.isEmpty)
+            XCTAssertTrue(diagnostics.events.isEmpty)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: gallery.url.path))
+            let deleted = await identities.session()
+            XCTAssertNil(deleted)
+            XCTAssertNil(defaults.object(forKey: PrivacyConsent.key))
+            try await client.deleteAccount() // Idempotent; must not register another account.
+            read.url = configuration.serviceURL.appending(path: "/v1/models")
+            let (_, revoked) = try await URLSession.shared.data(for: read)
+            XCTAssertEqual((revoked as? HTTPURLResponse)?.statusCode, 401)
+        } catch {
+            store.cancel()
+            try? await client.deleteAccount()
+            throw error
+        }
+        #endif
+    }
+}

@@ -25,7 +25,7 @@ Created by Jordan Erenrich. Built with SwiftUI for iOS and iPadOS 17 and later.
 1. Clone this repository and open `ColoringSheets.xcodeproj` in Xcode.
 2. Select the **ColoringSheets** scheme and an iPhone or iPad simulator.
 3. Run in Debug with `COLORING_MODE = mock` (the checked-in default). If you already have local overrides, use the `--mock` launch argument.
-4. Enter a description, choose Drawing detail in Settings, and tap **Make 3 demo sheets**.
+4. Enter a description, choose Drawing detail in Settings, and tap the sparkles button to make demo sheets.
 
 The offline demo uses sample images and makes no network requests or paid generations.
 

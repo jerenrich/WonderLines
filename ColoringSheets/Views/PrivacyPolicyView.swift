@@ -1,6 +1,30 @@
 import SwiftUI
 import WebKit
 
+/// Document navigation is deliberately narrower than the resources a policy
+/// page loads. A provider's site navigation must not become an in-app browser.
+enum PrivacyPolicyNavigation {
+    static func allowsDocument(_ url: URL?) -> Bool {
+        guard let url, let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.scheme?.lowercased() == "https", let host = parts.host?.lowercased(),
+              parts.user == nil, parts.password == nil,
+              parts.port == nil || parts.port == 443,
+              parts.query == nil || parts.query == "" else { return false }
+        let path = parts.percentEncodedPath.hasSuffix("/")
+            ? String(parts.percentEncodedPath.dropLast()) : parts.percentEncodedPath
+        let documents: [String: Set<String>] = [
+            "jerenrich.github.io": ["/WonderLines/privacy.html"],
+            "www.cloudflare.com": ["/privacypolicy"],
+            "openai.com": ["/policies/privacy-policy", "/en-US/policies/privacy-policy", "/en-GB/policies/privacy-policy"],
+            "fal.ai": ["/privacy", "/legal/privacy-policy"],
+            "docs.typesafe.ai": ["/legal"],
+            "typesafe.ai": ["/legal/privacy-policy"],
+            "www.apple.com": ["/legal/privacy", "/legal/privacy/en-ww", "/uk/legal/privacy"]
+        ]
+        return documents[host]?.contains(path) == true
+    }
+}
+
 /// Present from the invoking screen so closing the policy preserves its state.
 struct PrivacyPolicyLink: View {
     var title = "Privacy policy"
@@ -55,7 +79,7 @@ private struct PrivacyPolicyView: View {
             .alert("Link unavailable here", isPresented: $browser.showsUnsupportedLink) {
                 Button("OK", role: .cancel) {}
             } message: {
-                Text("This viewer opens web pages inside Wonder Lines. To email us, use Email support in Settings.")
+                Text("This viewer opens only the privacy policies for Wonder Lines and its service providers. Other pages and downloads are unavailable here. To email us, use Email support in Settings.")
             }
         }
     }
@@ -90,15 +114,23 @@ private final class PrivacyPolicyBrowser: NSObject, ObservableObject, WKNavigati
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        guard navigationAction.request.url?.scheme?.lowercased() == "https" else {
+        guard PrivacyPolicyNavigation.allowsDocument(navigationAction.request.url),
+              !navigationAction.shouldPerformDownload else {
             decisionHandler(.cancel)
-            showsUnsupportedLink = true
+            if navigationAction.targetFrame?.isMainFrame != false || navigationAction.navigationType == .linkActivated {
+                showsUnsupportedLink = true
+            }
             return
         }
-        // Keep target="_blank" links in this same view as well.
+        // Approved policy links with target="_blank" stay in this viewer.
+        // Script-created pop-ups are not another way to browse.
         if navigationAction.targetFrame == nil {
             decisionHandler(.cancel)
-            webView.load(navigationAction.request)
+            if navigationAction.navigationType == .linkActivated {
+                webView.load(navigationAction.request)
+            } else {
+                showsUnsupportedLink = true
+            }
         } else {
             decisionHandler(.allow)
         }
@@ -106,10 +138,23 @@ private final class PrivacyPolicyBrowser: NSObject, ObservableObject, WKNavigati
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-        if navigationResponse.isForMainFrame,
-           !navigationResponse.canShowMIMEType || (navigationResponse.response as? HTTPURLResponse).map({ $0.statusCode >= 400 }) == true {
+        // Check the final response too, so a server redirect cannot escape the
+        // document list. The same restriction applies to subframe documents.
+        guard PrivacyPolicyNavigation.allowsDocument(navigationResponse.response.url) else {
             decisionHandler(.cancel)
-            finishLoading(failed: true)
+            if navigationResponse.isForMainFrame {
+                showsUnsupportedLink = true
+                finishLoading(failed: true)
+            }
+            return
+        }
+        let response = navigationResponse.response
+        let mimeType = response.mimeType?.lowercased()
+        let attachment = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition")?.lowercased().contains("attachment") == true
+        if !navigationResponse.canShowMIMEType || !["text/html", "application/xhtml+xml"].contains(mimeType ?? "") || attachment ||
+            (response as? HTTPURLResponse).map({ $0.statusCode >= 400 }) == true {
+            decisionHandler(.cancel)
+            if navigationResponse.isForMainFrame { finishLoading(failed: true) }
         } else {
             decisionHandler(.allow)
         }
