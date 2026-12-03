@@ -4,7 +4,7 @@ Turn an idea into coloring sheets for iPhone and iPad. Describe a scene, choose 
 
 Created by Jordan Erenrich. Built with SwiftUI for iOS and iPadOS 17 and later.
 
-[Project website](https://jerenrich.github.io/WonderLines/) · [Privacy policy](https://jerenrich.github.io/WonderLines/privacy.html)
+[Download on the App Store](https://apps.apple.com/gb/app/wonder-lines/id6817505650) · [Project website](https://jerenrich.github.io/WonderLines/) · [Privacy policy](https://jerenrich.github.io/WonderLines/privacy.html)
 
 ![Wonder Lines on iPad showing a detailed coral-reef coloring page](docs/images/ipad-general-purpose-coloring.jpg)
 
